@@ -1,0 +1,209 @@
+---
+title: "Code for sdmTMB on Vilhemsborg"
+output: html_document
+date: "2025-08-14"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      message = FALSE,
+                      warning = FALSE,
+                      error = FALSE)
+```
+
+## First we load the necessary pacakges
+
+This are the packages we will use
+
+```{r loadpackages}
+library(ggplot2)
+library(dplyr)
+library(sdmTMB)
+library(sf)
+library(ggeffects)
+library(visreg)
+```
+
+## Data
+
+Then we will load the datasets first the data with the spatial characteristics
+
+```{r loadDatasets}
+gpkg_file <- "test_raw_data/COMPLETE_OFF_AP_with_buffer_ID_freq.gpkg"
+sf_object <- st_read(gpkg_file)
+```
+
+
+```{r loadDatasets}
+my_data <- st_drop_geometry(sf_object)
+my_data
+
+grid_sf <- st_read("test_raw_data/OFF_grid_covariables_dist_elev_freq.gpkg")
+
+grid <- as.data.frame(grid_sf)
+grid <- grid %>%
+  filter(!is.na(x), !is.na(y)) 
+```
+
+## Preparing the data for modeling
+
+First thing we will do is to generate new scaled variables to make it easier for the model
+
+```{r scaling}
+#Prep: scale covariates; keep copies for plotting
+my_data <- my_data |>
+  mutate(
+    dist_sc = scale(distance_to_forest)[,1],
+    elev_sc = scale(elevation_mean)[,1]
+  )
+```
+
+Then we modify the control on sdmTMB to give the model a better chance to converge
+
+```{r Control}
+# Simple, robust optimizer defaults (bump loops just a bit)
+ctrl_ok <- sdmTMBcontrol(
+  eval.max = 10000L, iter.max = 2000L,
+  nlminb_loops = 2L, newton_loops = 2L,
+  multiphase = TRUE, get_joint_precision = TRUE,
+  suppress_nlminb_warnings = TRUE
+)
+```
+
+Finally we generate some priors to help the model stabilize the spatial field, based on the extent of the field
+
+```{r priors}
+# Pick thresholds from your data (meters)
+library(FNN)
+
+# Median nearest-neighbour distance (m)
+xy <- as.matrix(my_data[, c("x","y")])
+med_nn <- FNN::knnx.dist(xy, xy, k = 2)[,2]
+med_nn <- median(med_nn, na.rm = TRUE)
+
+# Domain width (m)
+bb <- sf::st_bbox(sf_object)
+domain_width <- max(as.numeric(bb$xmax - bb$xmin),
+                    as.numeric(bb$ymax - bb$ymin))
+
+# Thresholds:
+R0 <- max(3 * med_nn, 0.05 * domain_width)  # meters; discourages very short ranges
+S0 <- 2.0                                    # link-scale SD; allows big variation but not unbounded
+
+# PC priors (spatial-only field). If you later add spatiotemporal="iid/rw/ar1",
+# you can also set 'matern_st = pc_matern(...)'.
+pri_ok <- sdmTMBpriors(
+  matern_s  = pc_matern(range_gt = R0, sigma_lt = S0)
+  # , matern_st = pc_matern(range_gt = R0, sigma_lt = S0), share_fields = FALSE
+)
+```
+
+## Selecting the mesh
+
+Mesh selection that adapts to point spacing to select this we propose candidates from your nearest-neighbor distance and scores meshes with 5-fold spatial CV on a simple delta model (so mesh choice isn’t driven by covariate wiggles).
+
+```{r}
+#nearest-neighbour distances (fast)
+nn_median <- function(dat, x="x", y="y") {
+  xy <- as.matrix(dat[, c(x,y)])
+  # use FNN to avoid O(n^2)
+  if (!requireNamespace("FNN", quietly = TRUE)) stop("Please install FNN")
+  d <- FNN::knnx.dist(xy, xy, k = 2)[,2] # 2nd column: nearest neighbor (excludes self)
+  median(d, na.rm = TRUE)
+}
+
+# Build candidate meshes from data-driven spacings
+build_mesh_candidates <- function(dat, x="x", y="y", cut_mults = c(0.8, 1, 1.5, 2),
+                                  inner_mults = c(2, 3, 4), outer_mult = 6) {
+  med_nn <- nn_median(dat, x, y)
+  cand <- expand.grid(
+    cutoff = pmax(1e-6, med_nn * cut_mults),
+    inner  = med_nn * cut_mults[1] * inner_mults
+  )
+  cand <- cand[order(cand$cutoff, cand$inner), ]
+  cand$outer <- cand$inner * outer_mult
+  cand
+}
+
+# Make k-means spatial folds for CV
+make_spatial_folds <- function(dat, k = 5, x="x", y="y", seed=123) {
+  set.seed(seed)
+  cl <- stats::kmeans(scale(dat[,c(x,y)]), centers = k, nstart = 20)
+  cl$cluster
+}
+
+# Score a mesh with CV on a simple delta model
+score_mesh_delta <- function(mesh, dat, response = "density", kfolds = 5) {
+  dat$fold_id <- make_spatial_folds(dat, k = kfolds)
+  # Simple model: intercept + spatial field only for mesh choice
+  res <- try(sdmTMB_cv(
+    as.formula(paste0(response, " ~ 1")),
+    data = dat, mesh = mesh, spatial = "on",
+    family = delta_truncated_nbinom1(link1 = "logit", link2 = "log"), # NB2 is typically stabler for scoring
+    k_folds = kfolds, fold_ids = "fold_id", control = ctrl_ok, priors = pri_ok
+  ), silent = TRUE)
+  if (inherits(res, "try-error") || is.null(res)) return(NA_real_)
+  # sdmTMB_cv usually returns sum_loglik; normalize per obs for comparability
+  if (!is.null(res$sum_loglik)) {
+    return(as.numeric(res$sum_loglik) / nrow(dat))
+  } else {
+    # fallback: mean held-out loglik if present
+    if (!is.null(res$fold_loglik)) return(mean(res$fold_loglik))
+    return(NA_real_)
+  }
+}
+
+# Run mesh search
+mesh_grid <- build_mesh_candidates(my_data, x="x", y="y")
+mesh_grid$score <- NA_real_
+
+for (i in seq_len(nrow(mesh_grid))) {
+  message("Scoring mesh ", i, "/", nrow(mesh_grid))
+  m <- make_mesh(my_data, c("x","y"),
+                 cutoff = mesh_grid$cutoff[i],
+                 max.edge = c(mesh_grid$inner[i], mesh_grid$outer[i]))
+  mesh_grid$score[i] <- score_mesh_delta(m, my_data)
+  if (is.na(mesh_grid$score[i])) mesh_grid$score[i] <- -Inf
+  message(paste(i, "score is:", mesh_grid$score[i], Sys.time()))
+}
+
+mesh_grid <- mesh_grid |> arrange(desc(score))
+print(mesh_grid)
+
+# Pick the top 1–3 meshes to try in the full model:
+best_mesh_specs <- head(mesh_grid, 3)
+make_mesh_from_row <- function(r) {
+  make_mesh(my_data, c("x","y"),
+            cutoff = r$cutoff, max.edge = c(r$inner, r$outer))
+}
+best_meshes <- lapply(split(best_mesh_specs, seq_len(nrow(best_mesh_specs))), \(r) make_mesh_from_row(r))
+
+```
+
+
+```{r}
+ctrl <- sdmTMBcontrol(
+   eval.max = 10000L,
+   iter.max = 2000L,
+   nlminb_loops = 2L,
+   newton_loops = 2L,
+   get_joint_precision = TRUE,
+   multiphase = TRUE,
+   suppress_nlminb_warnings = TRUE,
+   trace = 1
+ )
+
+#make model with covariables
+my_data$block <- factor(my_data$block)
+m1 <- sdmTMB(
+  data = my_data,
+  formula = density ~ s(dist_sc) + (1 | block),
+  mesh =best_meshes[[1]],
+  family = delta_truncated_nbinom1(),
+  spatial = "on",
+  control = ctrl_ok, 
+  priors = pri_ok
+)
+m1
+```
+
