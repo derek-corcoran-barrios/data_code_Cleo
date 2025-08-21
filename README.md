@@ -547,6 +547,18 @@ tidy(m1, effects = "ran_pars")
     ## 2     1 <NA>       sigma_O            1.59      0.257   1.16       2.18 
     ## 3     1 block      sd__(Intercept)    0.261    NA       0.0185     3.68
 
+The optimizer converged and the Hessian is positive-definite, so
+fixed-effect estimates and SEs are reliable. The two flags (ln_tau_O SE
+large; sigma_O \< 0.01) indicate that the spatial variance in one model
+component is effectively zero and not well identified. Because AIC
+increased when the spatial term was removed, we retain the spatial
+field: it improves fit (primarily via the encounter probability), even
+if the positive count field shrinks toward zero. Consequences: maps of
+that near-zero field shouldn’t be over-interpreted; inference should
+focus on the fixed effects and predictive validation (CV/AIC). If
+desired, one can tighten the PC prior on spatial SD (e.g., sigma_lt =
+1.5) to stabilize that component, but it’s not required.
+
 ## Cross-validation of the final model (grouped by block)
 
 ``` r
